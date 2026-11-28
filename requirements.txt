@@ -1,6 +1,11 @@
-fastapi
-uvicorn
-sqlalchemy
-psycopg2-binary
-pandas
-python-dotenv
+
+fastapi==0.165.0
+uvicorn==0.54.0
+sqlalchemy==2.1.9
+psycopg2-binary==2.9.13
+pandas==3.0.6
+numpy==2.4.6
+scikit-learn==1.6.1
+catboost==1.2.10
+joblib==1.6.0
+python-dotenv==1.2.4
