@@ -1,15 +1,17 @@
-
 from datetime import date
 from typing import Optional
 import os
+import io
 import pandas as pd
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sqlalchemy import text
 
 from services.database import engine
+from services.data_ingestion import procesar_carga_csv
+
 from services.feature_service import (
     obtener_features_frente1 as cargar_features_frente1,
     obtener_features_frente2 as cargar_features_frente2
@@ -19,16 +21,23 @@ from services.prediction_service import (
     predecir_frente2
 )
 from services.prediction_writer import guardar_predicciones
-
-
+from services.threshold_service import (
+    calcular_umbrales,
+    guardar_configuracion,
+    activar_configuracion
+)
+from uuid import UUID
+from services.evaluation_service import evaluar_predicciones
 # ============================================================
 # MODELOS DE SOLICITUD
 # ============================================================
 
 class SolicitudPrediccion(BaseModel):
     fecha: date
+    carga_id: UUID
 
-
+class SolicitudUmbrales(BaseModel):
+    periodo: str
 # ============================================================
 # CONFIGURACIÓN DE FASTAPI
 # ============================================================
@@ -41,7 +50,6 @@ app = FastAPI(
     ),
     version="1.0.0"
 )
-
 
 # ============================================================
 # CONFIGURACIÓN CORS
@@ -87,9 +95,120 @@ def verificar_estado():
 
 
 # ============================================================
-# CATÁLOGO Y DATOS HISTÓRICOS
+# CARGA DE DATOS HISTÓRICOS
 # ============================================================
 
+@app.post(
+    "/api/datos/cargar",
+    tags=["Carga de Datos"]
+)
+def cargar_datos_historicos(
+    archivo: UploadFile = File(...),
+    modo_prueba: bool = Query(
+        True,
+        description=(
+            "True: valida sin insertar. "
+            "False: guarda los registros en Supabase."
+        )
+    ),
+    es_prueba: bool = Query(
+        True,
+        description=(
+            "Identifica una carga guardada como datos de prueba. "
+            "Solo aplica cuando modo_prueba=False."
+        )
+    )
+):
+    """
+    Recibe un CSV mensual, valida sus registros
+    y permite probar o insertar los datos históricos.
+    """
+
+    # 1. Validar extensión
+    if not archivo.filename or not archivo.filename.lower().endswith(".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="El archivo debe tener formato CSV."
+        )
+
+    try:
+        contenido = archivo.file.read()
+
+        if not contenido:
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo está vacío."
+            )
+
+        # 2. Leer CSV
+        try:
+            datos = pd.read_csv(
+                io.BytesIO(contenido),
+                encoding="utf-8-sig"
+            )
+
+        except UnicodeDecodeError:
+            raise HTTPException(
+                status_code=400,
+                detail="No se pudo leer el CSV. Verifica su codificación."
+            )
+
+        except pd.errors.EmptyDataError:
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo CSV no contiene datos."
+            )
+
+        except pd.errors.ParserError:
+            raise HTTPException(
+                status_code=400,
+                detail="El archivo CSV tiene un formato inválido."
+            )
+
+        # 3. Validar o insertar según el modo seleccionado
+        resultado = procesar_carga_csv(
+            datos,
+            modo_prueba=modo_prueba,
+            nombre_archivo=archivo.filename,
+            es_prueba=es_prueba
+        )
+
+        # 4. Obtener información de la carga
+        resultado_insercion = resultado.get("resultado", {})
+        carga_id = resultado_insercion.get("carga_id")
+
+        # 5. Respuesta
+        return {
+            "estado": resultado["estado"],
+            "mensaje": resultado["mensaje"],
+            "archivo": archivo.filename,
+            "modo_prueba": modo_prueba,
+            "es_prueba": es_prueba,
+            "carga_id": carga_id,
+            "resultado": resultado
+        }
+
+    except HTTPException:
+        raise
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error al procesar el archivo: {str(e)}"
+        )
+
+    finally:
+        archivo.file.close()
+
+# ============================================================
+# CATÁLOGO Y DATOS HISTÓRICOS
+# ============================================================
 @app.get("/api/anp", tags=["Catálogo y Datos Históricos"])
 def listar_anp():
     """Retorna las 31 Áreas Naturales Protegidas registradas."""
@@ -134,7 +253,38 @@ def obtener_datos_historicos(
 
     return df.to_dict(orient="records")
 
+# ============================================================
+# HISTORIAL DE CARGAS
+# ============================================================
 
+@app.get(
+    "/api/datos/cargas",
+    tags=["Carga de Datos"]
+)
+def obtener_historial_cargas():
+    """
+    Retorna el historial de archivos registrados en cargas_datos.
+    """
+
+    query = text("""
+        SELECT
+            id,
+            nombre_archivo,
+            fecha_periodo,
+            es_prueba,
+            estado,
+            cantidad_registros
+        FROM public.cargas_datos
+        ORDER BY fecha_periodo DESC, id DESC
+    """)
+
+    with engine.connect() as conn:
+        registros = conn.execute(query).mappings().all()
+
+    return [
+        dict(registro)
+        for registro in registros
+    ]
 # ============================================================
 # FEATURE STORE
 # ============================================================
@@ -257,6 +407,7 @@ def obtener_predicciones_frente2(
     return df.to_dict(orient="records")
 
 
+
 @app.get("/api/dashboard/alertas", tags=["Predicciones para Dashboard"])
 def obtener_alertas_consolidadas(
     anp_codi: Optional[str] = Query(
@@ -266,11 +417,19 @@ def obtener_alertas_consolidadas(
     nivel_riesgo: Optional[str] = Query(
         None,
         description="Filtrar por riesgo (ej. CRÍTICO)"
+    ),
+    ultimo_periodo: bool = Query(
+        False,
+        description="Mostrar únicamente el último periodo evaluado"
     )
 ):
     """Une las predicciones de ambos frentes por ANP y mes."""
 
-    query = "SELECT * FROM vista_alertas_dashboard WHERE 1=1"
+    query = """
+        SELECT *
+        FROM public.vista_alertas_dashboard
+        WHERE 1=1
+    """
     params = {}
 
     if anp_codi:
@@ -280,6 +439,16 @@ def obtener_alertas_consolidadas(
     if nivel_riesgo:
         query += " AND nivel_riesgo_estimado = :nivel_riesgo"
         params["nivel_riesgo"] = nivel_riesgo.upper()
+
+    if ultimo_periodo:
+        query += """
+            AND fecha_evaluada = (
+                SELECT MAX(fecha_evaluada)
+                FROM public.vista_alertas_dashboard
+            )
+        """
+
+    query += " ORDER BY prioridad_operativa, anp_nombre"
 
     df = pd.read_sql(
         text(query),
@@ -291,19 +460,168 @@ def obtener_alertas_consolidadas(
 
 
 # ============================================================
+# GESTIÓN DE UMBRALES DEL FRENTE 1
+# ============================================================
+
+@app.get(
+    "/api/umbrales/configuracion-activa",
+    tags=["Gestión de Umbrales F1"]
+)
+def obtener_configuracion_activa():
+    """Retorna la configuración activa y sus 240 umbrales."""
+
+    with engine.connect() as conn:
+
+        configuracion = conn.execute(
+            text("""
+                SELECT *
+                FROM configuraciones_umbrales_f1
+                WHERE estado = 'ACTIVO'
+                LIMIT 1
+            """)
+        ).mappings().first()
+
+        if configuracion is None:
+            raise HTTPException(
+                status_code=404,
+                detail="No existe una configuración activa de umbrales."
+            )
+
+        umbrales = conn.execute(
+            text("""
+                SELECT
+                    anp_codi,
+                    mes,
+                    umbral_p75_ha,
+                    n_observaciones
+                FROM umbrales_f1
+                WHERE configuracion_id = :id
+                ORDER BY anp_codi, mes
+            """),
+            {"id": configuracion["id"]}
+        ).mappings().all()
+
+    return {
+        "configuracion": dict(configuracion),
+        "total_umbrales": len(umbrales),
+        "umbrales": [dict(row) for row in umbrales]
+    }
+
+
+@app.get(
+    "/api/umbrales/historial",
+    tags=["Gestión de Umbrales F1"]
+)
+def obtener_historial_umbrales():
+    """Retorna el historial de configuraciones de umbrales."""
+
+    query = text("""
+        SELECT
+            c.*,
+            COUNT(u.id) AS total_umbrales
+        FROM configuraciones_umbrales_f1 c
+        LEFT JOIN umbrales_f1 u
+            ON c.id = u.configuracion_id
+        GROUP BY c.id
+        ORDER BY c.fecha_calculo DESC, c.id DESC
+    """)
+
+    with engine.connect() as conn:
+        configuraciones = conn.execute(query).mappings().all()
+
+    return [
+        dict(configuracion)
+        for configuracion in configuraciones
+    ]
+
+
+@app.post(
+    "/api/umbrales/calcular",
+    tags=["Gestión de Umbrales F1"]
+)
+def calcular_nueva_configuracion(solicitud: SolicitudUmbrales):
+    """
+    Calcula y guarda una nueva configuración histórica.
+    No la activa automáticamente.
+    """
+
+    try:
+        resultado_calculo = calcular_umbrales(
+            solicitud.periodo
+        )
+
+        resultado_guardado = guardar_configuracion(
+            resultado_calculo
+        )
+
+        return {
+            "estado": "correcto",
+            "mensaje": (
+                "Configuración calculada y guardada "
+                "como histórica. No está activa."
+            ),
+            "periodo": solicitud.periodo,
+            "fecha_inicio": str(resultado_calculo["fecha_inicio"]),
+            "fecha_fin": str(resultado_calculo["fecha_fin"]),
+            "resultado": resultado_guardado
+        }
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error al calcular los umbrales: {str(e)}"
+        )
+
+
+@app.post(
+    "/api/umbrales/activar/{configuracion_id}",
+    tags=["Gestión de Umbrales F1"]
+)
+def activar_nueva_configuracion(configuracion_id: int):
+    """Activa una configuración previamente calculada."""
+
+    try:
+        resultado = activar_configuracion(configuracion_id)
+
+        return {
+            "estado": "correcto",
+            "mensaje": "Configuración activada correctamente.",
+            "resultado": resultado
+        }
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=str(e)
+        )
+
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Error al activar la configuración: {str(e)}"
+        )
+
+# ============================================================
 # EJECUCIÓN DE MODELOS Y ACTUALIZACIÓN DE PREDICCIONES
 # ============================================================
 
 @app.post("/api/predicciones/ejecutar", tags=["Ejecución de Modelos"])
 def ejecutar_predicciones(solicitud: SolicitudPrediccion):
     """
-    Ejecuta ambos modelos para una fecha de observación.
+    Ejecuta ambos modelos para una carga de datos específica.
 
     Frente 1: predice las hectáreas de deforestación del mes siguiente.
     Frente 2: clasifica el nivel de riesgo del mismo mes.
     """
 
     fecha = solicitud.fecha
+    carga_id = solicitud.carga_id
 
     # Validar que la fecha corresponda al primer día del mes.
     if fecha.day != 1:
@@ -361,7 +679,7 @@ def ejecutar_predicciones(solicitud: SolicitudPrediccion):
         ).date()
 
         # ----------------------------------------------------
-        # 5. GUARDAR PREDICCIONES EN SUPABASE
+        # 5. GUARDAR PREDICCIONES ASOCIADAS A LA CARGA
         # ----------------------------------------------------
 
         resultado = guardar_predicciones(
@@ -370,18 +688,26 @@ def ejecutar_predicciones(solicitud: SolicitudPrediccion):
             fecha_objetivo=fecha_objetivo,
             datos_f2=datos_f2,
             predicciones_f2=predicciones_f2,
-            fecha_observacion=fecha
+            fecha_observacion=fecha,
+            carga_id=carga_id
         )
 
         return {
             "estado": "correcto",
             "mensaje": "Predicciones generadas y guardadas correctamente.",
             "fecha_observacion": str(fecha),
+            "carga_id": str(carga_id),
             "resultado": resultado
         }
 
     except HTTPException:
         raise
+
+    except ValueError as e:
+        raise HTTPException(
+            status_code=422,
+            detail=str(e)
+        )
 
     except Exception as e:
         raise HTTPException(

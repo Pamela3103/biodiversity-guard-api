@@ -1,4 +1,5 @@
-﻿# Variables de entorno y credenciales
+﻿
+# Variables de entorno y credenciales
 .env
 .env.*
 !.env.example
@@ -6,10 +7,24 @@
 # Archivos temporales de Python
 __pycache__/
 *.py[cod]
+.pytest_cache/
 
 # Entornos virtuales
 .venv/
 venv/
+env/
 
-# Respaldos de la base de datos
+# Respaldos de base de datos
 backups/
+
+# Archivos de prueba locales
+biodiversity_guard_prueba_sintetica_*.csv
+probar_csv_sintetico.py
+
+# Copias de archivos
+* copy.py
+
+# Archivos temporales
+*.log
+.DS_Store
+Thumbs.db

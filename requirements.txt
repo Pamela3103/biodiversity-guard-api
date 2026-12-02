@@ -9,3 +9,5 @@ scikit-learn==1.6.1
 catboost==1.2.10
 joblib==1.6.0
 python-dotenv==1.2.4
+python-multipart==0.0.32
+plotly
